@@ -60,8 +60,11 @@ impl BufferedAudioStream {
     /// 音乐丢样本时谱面随之等待而非继续跑。
     pub fn consumed_frames(&self) -> u64 {
         let channels = self.inner.channels().max(1) as u64;
-        self.consumed_base_frames.load(Ordering::Acquire)
-            + self.buffer.total_consumed_samples() / channels
+        // A backward seek encodes a negative base with wrapping_sub. Decode it
+        // with the matching modular addition, including in overflow-checked builds.
+        self.consumed_base_frames
+            .load(Ordering::Acquire)
+            .wrapping_add(self.buffer.total_consumed_samples() / channels)
     }
 }
 
@@ -116,7 +119,55 @@ fn buffer_capacity(
 mod tests {
     use std::time::Duration;
 
-    use super::buffer_capacity;
+    use super::*;
+
+    struct SilentStream(u16);
+    impl AudioStream for SilentStream {
+        fn read(&self, _: &mut [f32], _: u64) -> usize {
+            0
+        }
+        fn seek(&self, _: u64) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn is_eof(&self) -> bool {
+            false
+        }
+        fn channels(&self) -> u16 {
+            self.0
+        }
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+    }
+
+    #[test]
+    fn consumed_clock_survives_backward_seek_and_keeps_advancing() {
+        for channels in [1u16, 2] {
+            // Keep the buffer unregistered so test writes/reads are deterministic.
+            let stream = BufferedAudioStream {
+                inner: Arc::new(SilentStream(channels)),
+                worker_handle: acquire_worker_handle().unwrap(),
+                buffer: Arc::new(AudioBuffer::new(32)),
+                io_gate: Arc::new(Mutex::new(())),
+                consumed_base_frames: AtomicU64::new(0),
+            };
+            let samples = vec![0.5; 4 * channels as usize];
+            let mut output = samples.clone();
+            stream.buffer.write(&samples);
+            stream.read(&mut output, 4);
+            assert_eq!(stream.consumed_frames(), 4);
+            for target in [1, 0, 100, 2, 0] {
+                stream.buffer.write(&samples); // Prefetch discarded by the seek.
+                stream.seek(target).unwrap();
+                assert_eq!(stream.consumed_frames(), target);
+                stream.read(&mut output, 4); // Underrun must not advance the clock.
+                assert_eq!(stream.consumed_frames(), target);
+                stream.buffer.write(&samples);
+                stream.read(&mut output, 4);
+                assert_eq!(stream.consumed_frames(), target + 4);
+            }
+        }
+    }
 
     #[test]
     fn buffer_capacity_supports_fractional_seconds() {
@@ -173,7 +224,9 @@ impl AudioStream for BufferedAudioStream {
         // 与 write_ptr/discard_before 体系错位，直接破坏播放。位置连续性由
         // base 单独承载。
         self.consumed_base_frames.store(
-            frame.wrapping_sub(self.buffer.total_consumed_samples() / self.inner.channels().max(1) as u64),
+            frame.wrapping_sub(
+                self.buffer.total_consumed_samples() / self.inner.channels().max(1) as u64,
+            ),
             Ordering::Release,
         );
         self.worker_handle.notify();
